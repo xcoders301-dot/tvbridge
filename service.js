@@ -1,18 +1,17 @@
 /*
- * tvbridge service v3 — berjalan di Node TizenBrew (di dalam TV).
+ * tvbridge service v4 — berjalan di Node TizenBrew (di dalam TV).
  *
- * Perubahan v3:
- *  - TIDAK lagi butuh modul `adbhost` (tidak tersedia di bundle TizenBrew).
- *    Klien sdb mini ditanam langsung di file ini (protokol ADB via net).
- *  - Bisa menjalankan perintah shell di TV dan membuka port debug (CDP)
- *    untuk app apa pun, termasuk app YouTube asli (111299001912).
+ * v4:
+ *  - klien sdb mini dengan urutan handshake benar (CNXN dulu, OPEN setelah
+ *    menerima CNXN dari device) — inilah yang membuat v3 tidak menghasilkan output
+ *  - log paket untuk diagnosis (/status?verbose=1)
  *
- * Endpoint (port 8094):
- *   GET /status                 info service + status sdb + port CDP terakhir
+ * Endpoint (port 8096):
+ *   GET /status[?verbose=1]     info service + status sdb + port CDP terakhir
  *   GET /exec?cmd=<perintah>    jalankan shell TV (sdb "shell:0 <cmd>")
  *   GET /debug?app=<appId>      minta TV membuka debug app, balikan port CDP
  *   GET /raw?service=<str>      kirim service string sdb apa adanya
- *   GET /probe                  tes koneksi ke sdb lokal saja
+ *   GET /probe                  tes koneksi + handshake sdb (shell:0 id)
  *   GET /log                    log ringkas
  */
 
@@ -20,13 +19,14 @@ var http = require('http');
 var net = require('net');
 var url = require('url');
 
-var PORT = 8094;
+var PORT = 8096;
 var MAXLOG = 60;
 var SDB_PORT = 26101;
 
 var state = {
     startedAt: Date.now(),
     log: [],
+    packets: [],
     sdbOk: false,
     sdbError: null,
     lastCmd: null,
@@ -40,6 +40,11 @@ function note(msg) {
     state.log.push(line);
     if (state.log.length > MAXLOG) state.log.shift();
     try { console.log('[tvbridge] ' + msg); } catch (e) {}
+}
+
+function pktNote(msg) {
+    state.packets.push(new Date().toISOString().slice(11, 23) + ' ' + msg);
+    if (state.packets.length > 60) state.packets.shift();
 }
 
 function send(res, code, obj) {
@@ -62,6 +67,14 @@ var C = {
     AUTH: 0x41555448
 };
 
+var CNAME = {};
+CNAME[C.CNXN] = 'CNXN';
+CNAME[C.OKAY] = 'OKAY';
+CNAME[C.OPEN] = 'OPEN';
+CNAME[C.WRTE] = 'WRTE';
+CNAME[C.CLSE] = 'CLSE';
+CNAME[C.AUTH] = 'AUTH';
+
 function packet(cmd, arg0, arg1, data) {
     var d = data || Buffer.alloc(0);
     var h = Buffer.alloc(24);
@@ -83,6 +96,7 @@ function sdbRun(service, cb) {
     var localId = 1;
     var remoteId = 0;
     var opened = false;
+    var sentOpen = false;
     var done = false;
     var idleTimer = null;
     var hardTimer = null;
@@ -103,30 +117,33 @@ function sdbRun(service, cb) {
             state.sdbOk = true;
             state.sdbError = null;
         }
+        pktNote('SELESAI tag=' + tag + ' bytes=' + out.length);
         cb(err, out, tag);
     }
 
     function armIdle() {
         if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(function () { finish(null, 'idle'); }, 1500);
+        idleTimer = setTimeout(function () { finish(null, 'idle'); }, 2000);
+    }
+
+    function doOpen() {
+        if (sentOpen) return;
+        sentOpen = true;
+        pktNote('KIRIM OPEN "' + service + '"');
+        socket.write(packet(C.OPEN, localId, 0, Buffer.from(service + '\0', 'utf8')));
     }
 
     hardTimer = setTimeout(function () { finish(null, 'timeout'); }, 15000);
 
     socket.on('connect', function () {
         note('sdb tersambung ke 127.0.0.1:' + SDB_PORT);
+        pktNote('KIRIM CNXN');
         socket.write(packet(C.CNXN, 0x01000000, 262144, Buffer.from('host::\0', 'utf8')));
-        socket.write(packet(C.OPEN, localId, 0, Buffer.from(service + '\0', 'utf8')));
         armIdle();
     });
 
-    socket.on('error', function (e) {
-        finish(e, 'error');
-    });
-
-    socket.on('close', function () {
-        finish(null, 'close');
-    });
+    socket.on('error', function (e) { finish(e, 'error'); });
+    socket.on('close', function () { finish(null, 'close'); });
 
     socket.on('data', function (d) {
         buf = Buffer.concat([buf, d]);
@@ -138,8 +155,14 @@ function sdbRun(service, cb) {
             if (buf.length < 24 + len) break;
             var data = buf.slice(24, 24 + len);
             buf = buf.slice(24 + len);
+            pktNote('TERIMA ' + (CNAME[cmd] || ('0x' + cmd.toString(16))) +
+                    ' a0=' + arg0 + ' a1=' + arg1 + ' len=' + len);
 
-            if (cmd === C.WRTE) {
+            if (cmd === C.CNXN) {
+                note('banner sdb: ' + data.toString('utf8').slice(0, 60));
+                doOpen();
+                armIdle();
+            } else if (cmd === C.WRTE) {
                 if (!remoteId) remoteId = arg0;
                 chunks.push(Buffer.from(data));
                 socket.write(packet(C.OKAY, localId, remoteId, Buffer.alloc(0)));
@@ -155,9 +178,6 @@ function sdbRun(service, cb) {
                 return finish(null, 'clse');
             } else if (cmd === C.AUTH) {
                 return finish(new Error('sdb meminta autentikasi (AUTH)'), 'auth');
-            } else if (cmd === C.CNXN) {
-                note('banner sdb: ' + data.toString('utf8').slice(0, 60));
-                armIdle();
             }
         }
     });
@@ -178,9 +198,9 @@ var server = http.createServer(function (req, res) {
     state.hits++;
 
     if (u.pathname === '/status') {
-        return send(res, 200, {
+        var s = {
             ok: true,
-            version: 3,
+            version: 4,
             port: PORT,
             uptimeMs: Date.now() - state.startedAt,
             sdbOk: state.sdbOk,
@@ -189,12 +209,16 @@ var server = http.createServer(function (req, res) {
             hits: state.hits,
             lastCmd: state.lastCmd,
             lastCmdOut: (state.lastCmdOut || '').slice(0, 300)
-        });
+        };
+        if (q.verbose) s.packets = state.packets;
+        return send(res, 200, s);
     }
 
     if (u.pathname === '/probe') {
         return sdbRun('shell:0 id', function (err, out, tag) {
-            send(res, 200, { ok: !err, tag: tag, out: out, error: err ? String(err.message || err) : null });
+            var o = { ok: !err, tag: tag, out: out, error: err ? String(err.message || err) : null };
+            if (q.verbose) o.packets = state.packets;
+            send(res, 200, o);
         });
     }
 
@@ -229,11 +253,11 @@ var server = http.createServer(function (req, res) {
     }
 
     if (u.pathname === '/log') {
-        return send(res, 200, { ok: true, log: state.log, lastCmdOut: state.lastCmdOut });
+        return send(res, 200, { ok: true, log: state.log, packets: state.packets, lastCmdOut: state.lastCmdOut });
     }
 
     return send(res, 404, { ok: false, error: 'rute tidak dikenal: ' + u.pathname });
 });
 
 server.on('error', function (e) { note('server error: ' + (e && e.message ? e.message : e)); });
-server.listen(PORT, function () { note('service v3 siap di port ' + PORT); });
+server.listen(PORT, function () { note('service v4 siap di port ' + PORT); });
