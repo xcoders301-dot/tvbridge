@@ -1,11 +1,13 @@
 /*
  * tvbridge service v7 — berjalan di Node TizenBrew (di dalam TV).
  *
- * v8: /sh memakai execSync (pola Installer yang terbukti jalan di TV ini);
- *     exec async sebelumnya mematikan proses service.
+ * v9: /launch — buka app/konten lewat tizen.application.launchAppControl
+ *     (jalur ke app YouTube native, yang tidak punya port CDP).
  *
  * Endpoint (port dinamis 8097..8199):
  *   GET /status[?verbose=1]
+ *   GET /apps[?all=1]             daftar app terpasang (tizen.application)
+ *   GET /launch?app=&uri=&op=&mime=   launch app / konten via app control
  *   GET /sh?cmd=<perintah>        jalankan shell TV (/bin/sh -c), ambil output
  *   GET /devip?ip=<ip>            set developerIP TV (buxton2ctl)
  *   GET /scan?lo=8000&hi=9000     scan TCP di 127.0.0.1 TV
@@ -23,7 +25,13 @@ var url = require('url');
 var childProcess = null;
 try { childProcess = require('child_process'); } catch (e) {}
 
-var VERSION = 8;
+var T = null;
+try {
+    if (typeof tizen !== 'undefined' && tizen) T = tizen;
+    else if (typeof global !== 'undefined' && global.tizen) T = global.tizen;
+} catch (e) {}
+
+var VERSION = 9;
 var PORT_START = 8097;
 var PORT_END = 8199;
 var MAXLOG = 80;
@@ -262,6 +270,64 @@ function handler(req, res) {
                 { timeout: 15000, encoding: 'utf8' }) || '');
         } catch (e) { m2 = String(e && e.message ? e.message : e); e2 = String((e && e.stderr) || ''); }
         return send(res, 200, { ok: !m2, ip: ip, stdout: o2, stderr: e2, error: m2 });
+    }
+
+    if (u.pathname === '/apps') {
+        if (!T || !T.application || !T.application.getAppsInfo) {
+            return send(res, 500, { ok: false, error: 'tizen.application.getAppsInfo tidak tersedia' });
+        }
+        return T.application.getAppsInfo(function (list) {
+            var arr = (list || []).map(function (a) {
+                return { id: a.id, name: a.name, type: a.appType, categories: a.categories };
+            });
+            var filtered = arr.filter(function (a) {
+                return /youtube|brew|tube/i.test(String(a.id) + ' ' + String(a.name));
+            });
+            send(res, 200, { ok: true, total: arr.length, apps: (q.all ? arr : filtered) });
+        }, function (e) {
+            send(res, 500, { ok: false, error: String(e && e.message ? e.message : e) });
+        });
+    }
+
+    if (u.pathname === '/launch') {
+        var appId = String(q.app || '111299001912');
+        var uri = q.uri ? String(q.uri) : null;
+        var op = String(q.op || 'http://tizen.org/appcontrol/operation/view');
+        var mime = q.mime ? String(q.mime) : null;
+        if (!T || !T.application) {
+            return send(res, 500, { ok: false, error: 'tizen.application tidak tersedia' });
+        }
+        var seen = { app: appId, uri: uri, op: op };
+        function okLaunch(via, extra) {
+            var o = { ok: true, via: via, app: appId, uri: uri, op: op };
+            if (extra) for (var k in extra) o[k] = extra[k];
+            note('launch ok via ' + via + ' ' + appId + ' ' + String(uri || ''));
+            send(res, 200, o);
+        }
+        function failLaunch(via, e) {
+            note('launch GAGAL via ' + via + ': ' + String(e && e.message ? e.message : e));
+            send(res, 200, { ok: false, via: via, app: appId, uri: uri, op: op,
+                error: String(e && e.message ? e.message : e) });
+        }
+        try {
+            if (uri && T.application.launchAppControl) {
+                var ac = new T.ApplicationControl(op, uri, mime, null, []);
+                return T.application.launchAppControl(ac, appId, function () {
+                    okLaunch('appcontrol');
+                }, function (e) {
+                    try {
+                        T.application.launch(appId, function () {
+                            okLaunch('launch-fallback', { appcontrolError: String(e && e.message ? e.message : e) });
+                        }, function (e2) { failLaunch('launch', e2); });
+                    } catch (e3) { failLaunch('appcontrol', e); }
+                });
+            }
+            return T.application.launch(appId, function () {
+                okLaunch('launch');
+            }, function (e) { failLaunch('launch', e); });
+        } catch (e) {
+            return failLaunch('exception', e);
+        }
     }
 
     if (u.pathname === '/scan') {
