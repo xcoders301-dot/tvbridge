@@ -1,13 +1,15 @@
 /*
  * tvbridge service v7 — berjalan di Node TizenBrew (di dalam TV).
  *
- * v9: /launch — buka app/konten lewat tizen.application.launchAppControl
- *     (jalur ke app YouTube native, yang tidak punya port CDP).
+ * v10: /media — baca/atur media yang sedang diputar lewat tizen.mediacontrol
+ *      (untuk verifikasi & kontrol app YouTube native).
  *
  * Endpoint (port dinamis 8097..8199):
  *   GET /status[?verbose=1]
  *   GET /apps[?all=1]             daftar app terpasang (tizen.application)
  *   GET /launch?app=&uri=&op=&mime=   launch app / konten via app control
+ *   GET /media                    status media (getPlaybackInfo)
+ *   GET /media?do=play|pause|stop|next|prev
  *   GET /sh?cmd=<perintah>        jalankan shell TV (/bin/sh -c), ambil output
  *   GET /devip?ip=<ip>            set developerIP TV (buxton2ctl)
  *   GET /scan?lo=8000&hi=9000     scan TCP di 127.0.0.1 TV
@@ -31,7 +33,7 @@ try {
     else if (typeof global !== 'undefined' && global.tizen) T = global.tizen;
 } catch (e) {}
 
-var VERSION = 9;
+var VERSION = 10;
 var PORT_START = 8097;
 var PORT_END = 8199;
 var MAXLOG = 80;
@@ -327,6 +329,58 @@ function handler(req, res) {
             }, function (e) { failLaunch('launch', e); });
         } catch (e) {
             return failLaunch('exception', e);
+        }
+    }
+
+    if (u.pathname === '/media') {
+        if (!T || !T.mediacontrol) {
+            return send(res, 500, { ok: false, error: 'tizen.mediacontrol tidak tersedia' });
+        }
+        var act = q.do ? String(q.do) : '';
+        function mediaInfo(via) {
+            try {
+                T.mediacontrol.getPlaybackInfo(function (info) {
+                    var o = { ok: true, via: via };
+                    if (info) {
+                        o.state = info.state;
+                        o.position = info.position;
+                        o.duration = info.duration;
+                        o.seekable = info.seekable;
+                        o.metadata = info.metadata || null;
+                        o.extra = info.extra || null;
+                    }
+                    send(res, 200, o);
+                }, function (e) {
+                    send(res, 200, { ok: false, via: via, error: String(e && e.message ? e.message : e) });
+                });
+            } catch (e) {
+                send(res, 500, { ok: false, via: via, error: String(e && e.message ? e.message : e) });
+            }
+        }
+        try {
+            if (!act) return mediaInfo('info');
+            var map = {
+                play: 'play', pause: 'pause', stop: 'stop',
+                next: 'next', prev: 'prev', previous: 'prev'
+            };
+            if (map[act] && typeof T.mediacontrol[map[act]] === 'function') {
+                return T.mediacontrol[map[act]](function () {
+                    setTimeout(function () { mediaInfo('after-' + act); }, 600);
+                }, function (e) {
+                    send(res, 200, { ok: false, action: act, error: String(e && e.message ? e.message : e) });
+                });
+            }
+            if (act === 'seek' && typeof T.mediacontrol.seekTo === 'function') {
+                var ms = Number(q.ms || 0);
+                return T.mediacontrol.seekTo(function () {
+                    setTimeout(function () { mediaInfo('after-seek'); }, 400);
+                }, function (e) {
+                    send(res, 200, { ok: false, action: act, error: String(e && e.message ? e.message : e) });
+                }, ms);
+            }
+            return send(res, 400, { ok: false, error: 'aksi tidak dikenal: ' + act });
+        } catch (e) {
+            return send(res, 500, { ok: false, error: String(e && e.message ? e.message : e) });
         }
     }
 
