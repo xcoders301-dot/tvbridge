@@ -1,8 +1,8 @@
 /*
  * tvbridge service v7 — berjalan di Node TizenBrew (di dalam TV).
  *
- * v7 (terobosan): modul inti Node tersedia di sandbox service, jadi kita bisa
- * menjalankan perintah shell TV langsung lewat child_process — tanpa sdb.
+ * v8: /sh memakai execSync (pola Installer yang terbukti jalan di TV ini);
+ *     exec async sebelumnya mematikan proses service.
  *
  * Endpoint (port dinamis 8097..8199):
  *   GET /status[?verbose=1]
@@ -23,7 +23,7 @@ var url = require('url');
 var childProcess = null;
 try { childProcess = require('child_process'); } catch (e) {}
 
-var VERSION = 7;
+var VERSION = 8;
 var PORT_START = 8097;
 var PORT_END = 8199;
 var MAXLOG = 80;
@@ -227,33 +227,41 @@ function handler(req, res) {
 
     if (u.pathname === '/sh') {
         if (!q.cmd) return send(res, 400, { ok: false, error: 'perlu ?cmd=' });
-        if (!childProcess) return send(res, 500, { ok: false, error: 'child_process tidak tersedia' });
+        if (!childProcess || !childProcess.execSync) {
+            return send(res, 500, { ok: false, error: 'child_process.execSync tidak tersedia' });
+        }
         var cmd = String(q.cmd);
         var to = q.timeout ? Number(q.timeout) : 20000;
         note('sh: ' + cmd.slice(0, 80));
-        return childProcess.exec(cmd, { timeout: to, maxBuffer: 2 * 1024 * 1024 }, function (err, stdout, stderr) {
-            send(res, 200, {
-                ok: !err,
-                code: err ? (err.code === undefined ? -1 : err.code) : 0,
-                killed: err && err.killed ? true : false,
-                stdout: String(stdout || ''),
-                stderr: String(stderr || ''),
-                error: err ? String(err.message || err) : null
-            });
+        var out = '', errOut = '', code = 0, errMsg = null;
+        try {
+            out = String(childProcess.execSync(cmd, {
+                timeout: to,
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'pipe']
+            }) || '');
+        } catch (e) {
+            code = (e && e.status !== undefined && e.status !== null) ? e.status : -1;
+            errOut = String((e && (e.stderr || (e.output && e.output[2]))) || '');
+            errMsg = String(e && e.message ? e.message : e);
+        }
+        return send(res, 200, {
+            ok: !errMsg, code: code, stdout: out, stderr: errOut, error: errMsg
         });
     }
 
     if (u.pathname === '/devip') {
         if (!q.ip) return send(res, 400, { ok: false, error: 'perlu ?ip=' });
-        if (!childProcess) return send(res, 500, { ok: false, error: 'child_process tidak tersedia' });
+        if (!childProcess || !childProcess.execSync) {
+            return send(res, 500, { ok: false, error: 'child_process.execSync tidak tersedia' });
+        }
         var ip = String(q.ip);
-        return childProcess.exec('buxton2ctl set-string system db/sdk/develop/ip ' + ip,
-            { timeout: 15000 }, function (err, stdout, stderr) {
-                send(res, 200, {
-                    ok: !err, ip: ip, stdout: String(stdout || ''),
-                    stderr: String(stderr || ''), error: err ? String(err.message || err) : null
-                });
-            });
+        var o2 = '', e2 = '', m2 = null;
+        try {
+            o2 = String(childProcess.execSync('buxton2ctl set-string system db/sdk/develop/ip ' + ip,
+                { timeout: 15000, encoding: 'utf8' }) || '');
+        } catch (e) { m2 = String(e && e.message ? e.message : e); e2 = String((e && e.stderr) || ''); }
+        return send(res, 200, { ok: !m2, ip: ip, stdout: o2, stderr: e2, error: m2 });
     }
 
     if (u.pathname === '/scan') {
