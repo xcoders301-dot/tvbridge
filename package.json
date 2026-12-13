@@ -1,0 +1,12 @@
+{
+  "name": "tvbridge",
+  "appName": "TV Bridge",
+  "version": "1.0.0",
+  "description": "Kendali YouTube TV dari LAN: play by id, search, pause, status. Tanpa Cast, tanpa Lounge.",
+  "packageType": "mods",
+  "websiteURL": "https://www.youtube.com/tv",
+  "main": "bridge.js",
+  "serviceFile": "service.js",
+  "keys": [],
+  "license": "MIT"
+}
