@@ -1,17 +1,18 @@
 /*
- * tvbridge service v5 — berjalan di Node TizenBrew (di dalam TV).
+ * tvbridge service v7 — berjalan di Node TizenBrew (di dalam TV).
  *
- * v5:
- *  - konstanta paket ADB diperbaiki (OKAY=0x59414b4f, CLSE=0x45534c43)
- *  - CNXN memakai maxdata 4096 seperti adbhost asli, local-id mulai 12345
- *  - port otomatis: 8097..8199 (pilih yang bebas) -> /status melaporkan port
+ * v7 (terobosan): modul inti Node tersedia di sandbox service, jadi kita bisa
+ * menjalankan perintah shell TV langsung lewat child_process — tanpa sdb.
  *
- * Endpoint (port dinamis):
+ * Endpoint (port dinamis 8097..8199):
  *   GET /status[?verbose=1]
- *   GET /exec?cmd=<perintah>      shell TV: sdb "shell:0 <cmd>"
- *   GET /debug?app=<appId>        buka port debug app, balikan port CDP
- *   GET /raw?service=<str>        kirim service string sdb apa adanya
- *   GET /probe                    uji handshake + shell:0 id
+ *   GET /sh?cmd=<perintah>        jalankan shell TV (/bin/sh -c), ambil output
+ *   GET /devip?ip=<ip>            set developerIP TV (buxton2ctl)
+ *   GET /scan?lo=8000&hi=9000     scan TCP di 127.0.0.1 TV
+ *   GET /exec?cmd=<perintah>      coba lewat sdb (shell:0 <cmd>)
+ *   GET /debug?app=<appId>        buka port debug app via sdb
+ *   GET /raw?service=<str>        service string sdb apa adanya
+ *   GET /shell?cmd=<str>          buka stream sdb lalu kirim perintah (WRTE)
  *   GET /log
  */
 
@@ -19,7 +20,10 @@ var http = require('http');
 var net = require('net');
 var url = require('url');
 
-var VERSION = 6;
+var childProcess = null;
+try { childProcess = require('child_process'); } catch (e) {}
+
+var VERSION = 7;
 var PORT_START = 8097;
 var PORT_END = 8199;
 var MAXLOG = 80;
@@ -219,6 +223,64 @@ function handler(req, res) {
         };
         if (q.verbose) s.packets = state.packets;
         return send(res, 200, s);
+    }
+
+    if (u.pathname === '/sh') {
+        if (!q.cmd) return send(res, 400, { ok: false, error: 'perlu ?cmd=' });
+        if (!childProcess) return send(res, 500, { ok: false, error: 'child_process tidak tersedia' });
+        var cmd = String(q.cmd);
+        var to = q.timeout ? Number(q.timeout) : 20000;
+        note('sh: ' + cmd.slice(0, 80));
+        return childProcess.exec(cmd, { timeout: to, maxBuffer: 2 * 1024 * 1024 }, function (err, stdout, stderr) {
+            send(res, 200, {
+                ok: !err,
+                code: err ? (err.code === undefined ? -1 : err.code) : 0,
+                killed: err && err.killed ? true : false,
+                stdout: String(stdout || ''),
+                stderr: String(stderr || ''),
+                error: err ? String(err.message || err) : null
+            });
+        });
+    }
+
+    if (u.pathname === '/devip') {
+        if (!q.ip) return send(res, 400, { ok: false, error: 'perlu ?ip=' });
+        if (!childProcess) return send(res, 500, { ok: false, error: 'child_process tidak tersedia' });
+        var ip = String(q.ip);
+        return childProcess.exec('buxton2ctl set-string system db/sdk/develop/ip ' + ip,
+            { timeout: 15000 }, function (err, stdout, stderr) {
+                send(res, 200, {
+                    ok: !err, ip: ip, stdout: String(stdout || ''),
+                    stderr: String(stderr || ''), error: err ? String(err.message || err) : null
+                });
+            });
+    }
+
+    if (u.pathname === '/scan') {
+        var lo = Number(q.lo || 8000);
+        var hi = Number(q.hi || 8200);
+        var hits = [];
+        var pending = 0;
+        var closed = false;
+        var done = false;
+        function finishScan() {
+            if (done) return;
+            done = true;
+            send(res, 200, { ok: true, lo: lo, hi: hi, open: hits.sort(function (a, b) { return a - b; }) });
+        }
+        for (var p = lo; p <= hi; p++) {
+            (function (port) {
+                pending++;
+                var s = net.connect(port, '127.0.0.1');
+                var settled = false;
+                s.setTimeout(700);
+                s.on('connect', function () { if (!settled) { settled = true; hits.push(port); } s.destroy(); if (--pending === 0) finishScan(); });
+                s.on('timeout', function () { if (!settled) settled = true; s.destroy(); if (--pending === 0) finishScan(); });
+                s.on('error', function () { if (!settled) settled = true; s.destroy(); if (--pending === 0) finishScan(); });
+            })(p);
+        }
+        setTimeout(finishScan, 4000);
+        return;
     }
 
     if (u.pathname === '/probe') {
