@@ -1,30 +1,33 @@
 /*
- * tvbridge service v4 — berjalan di Node TizenBrew (di dalam TV).
+ * tvbridge service v5 — berjalan di Node TizenBrew (di dalam TV).
  *
- * v4:
- *  - klien sdb mini dengan urutan handshake benar (CNXN dulu, OPEN setelah
- *    menerima CNXN dari device) — inilah yang membuat v3 tidak menghasilkan output
- *  - log paket untuk diagnosis (/status?verbose=1)
+ * v5:
+ *  - konstanta paket ADB diperbaiki (OKAY=0x59414b4f, CLSE=0x45534c43)
+ *  - CNXN memakai maxdata 4096 seperti adbhost asli, local-id mulai 12345
+ *  - port otomatis: 8097..8199 (pilih yang bebas) -> /status melaporkan port
  *
- * Endpoint (port 8096):
- *   GET /status[?verbose=1]     info service + status sdb + port CDP terakhir
- *   GET /exec?cmd=<perintah>    jalankan shell TV (sdb "shell:0 <cmd>")
- *   GET /debug?app=<appId>      minta TV membuka debug app, balikan port CDP
- *   GET /raw?service=<str>      kirim service string sdb apa adanya
- *   GET /probe                  tes koneksi + handshake sdb (shell:0 id)
- *   GET /log                    log ringkas
+ * Endpoint (port dinamis):
+ *   GET /status[?verbose=1]
+ *   GET /exec?cmd=<perintah>      shell TV: sdb "shell:0 <cmd>"
+ *   GET /debug?app=<appId>        buka port debug app, balikan port CDP
+ *   GET /raw?service=<str>        kirim service string sdb apa adanya
+ *   GET /probe                    uji handshake + shell:0 id
+ *   GET /log
  */
 
 var http = require('http');
 var net = require('net');
 var url = require('url');
 
-var PORT = 8096;
-var MAXLOG = 60;
+var VERSION = 5;
+var PORT_START = 8097;
+var PORT_END = 8199;
+var MAXLOG = 80;
 var SDB_PORT = 26101;
 
 var state = {
     startedAt: Date.now(),
+    port: null,
     log: [],
     packets: [],
     sdbOk: false,
@@ -44,7 +47,7 @@ function note(msg) {
 
 function pktNote(msg) {
     state.packets.push(new Date().toISOString().slice(11, 23) + ' ' + msg);
-    if (state.packets.length > 60) state.packets.shift();
+    if (state.packets.length > 80) state.packets.shift();
 }
 
 function send(res, code, obj) {
@@ -60,11 +63,11 @@ function send(res, code, obj) {
 /* ------------------------------------------------- klien sdb mini (ADB) */
 var C = {
     CNXN: 0x4e584e43,
-    OKAY: 0x4f4b4159,
+    OKAY: 0x59414b4f,
     OPEN: 0x4e45504f,
-    WRTE: 0x57525445,
-    CLSE: 0x434c5345,
-    AUTH: 0x41555448
+    WRTE: 0x45545257,
+    CLSE: 0x45534c43,
+    AUTH: 0x48545541
 };
 
 var CNAME = {};
@@ -89,13 +92,14 @@ function packet(cmd, arg0, arg1, data) {
     return Buffer.concat([h, d]);
 }
 
+var LOCAL_ID = 12345;
+
 function sdbRun(service, cb) {
     var socket = net.connect(SDB_PORT, '127.0.0.1');
     var chunks = [];
     var buf = Buffer.alloc(0);
-    var localId = 1;
-    var remoteId = 0;
-    var opened = false;
+    var localId = LOCAL_ID;
+    var remoteId = -1;
     var sentOpen = false;
     var done = false;
     var idleTimer = null;
@@ -123,7 +127,7 @@ function sdbRun(service, cb) {
 
     function armIdle() {
         if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(function () { finish(null, 'idle'); }, 2000);
+        idleTimer = setTimeout(function () { finish(null, 'idle'); }, 2500);
     }
 
     function doOpen() {
@@ -136,12 +140,10 @@ function sdbRun(service, cb) {
     hardTimer = setTimeout(function () { finish(null, 'timeout'); }, 15000);
 
     socket.on('connect', function () {
-        note('sdb tersambung ke 127.0.0.1:' + SDB_PORT);
         pktNote('KIRIM CNXN');
-        socket.write(packet(C.CNXN, 0x01000000, 262144, Buffer.from('host::\0', 'utf8')));
+        socket.write(packet(C.CNXN, 0x01000000, 4096, Buffer.from('host::\0', 'utf8')));
         armIdle();
     });
-
     socket.on('error', function (e) { finish(e, 'error'); });
     socket.on('close', function () { finish(null, 'close'); });
 
@@ -163,18 +165,15 @@ function sdbRun(service, cb) {
                 doOpen();
                 armIdle();
             } else if (cmd === C.WRTE) {
-                if (!remoteId) remoteId = arg0;
+                if (remoteId < 0) remoteId = arg0;
                 chunks.push(Buffer.from(data));
                 socket.write(packet(C.OKAY, localId, remoteId, Buffer.alloc(0)));
                 armIdle();
             } else if (cmd === C.OKAY) {
-                if (arg0 === localId && !opened) {
-                    opened = true;
-                    remoteId = arg1;
-                }
+                if (arg1 === localId && remoteId < 0) remoteId = arg0;
                 armIdle();
             } else if (cmd === C.CLSE) {
-                socket.write(packet(C.CLSE, localId, remoteId || arg0, Buffer.alloc(0)));
+                socket.write(packet(C.CLSE, localId, remoteId, Buffer.alloc(0)));
                 return finish(null, 'clse');
             } else if (cmd === C.AUTH) {
                 return finish(new Error('sdb meminta autentikasi (AUTH)'), 'auth');
@@ -192,7 +191,7 @@ function parsePort(text) {
 }
 
 /* --------------------------------------------------------------- server */
-var server = http.createServer(function (req, res) {
+function handler(req, res) {
     var u = url.parse(req.url, true);
     var q = u.query || {};
     state.hits++;
@@ -200,8 +199,8 @@ var server = http.createServer(function (req, res) {
     if (u.pathname === '/status') {
         var s = {
             ok: true,
-            version: 4,
-            port: PORT,
+            version: VERSION,
+            port: state.port,
             uptimeMs: Date.now() - state.startedAt,
             sdbOk: state.sdbOk,
             sdbError: state.sdbError,
@@ -216,7 +215,7 @@ var server = http.createServer(function (req, res) {
 
     if (u.pathname === '/probe') {
         return sdbRun('shell:0 id', function (err, out, tag) {
-            var o = { ok: !err, tag: tag, out: out, error: err ? String(err.message || err) : null };
+            var o = { ok: !err && out.length > 0, tag: tag, out: out, error: err ? String(err.message || err) : null };
             if (q.verbose) o.packets = state.packets;
             send(res, 200, o);
         });
@@ -257,7 +256,20 @@ var server = http.createServer(function (req, res) {
     }
 
     return send(res, 404, { ok: false, error: 'rute tidak dikenal: ' + u.pathname });
-});
+}
 
-server.on('error', function (e) { note('server error: ' + (e && e.message ? e.message : e)); });
-server.listen(PORT, function () { note('service v4 siap di port ' + PORT); });
+var server = http.createServer(handler);
+var tryPort = PORT_START;
+
+server.on('error', function (e) {
+    if (e && e.code === 'EADDRINUSE' && tryPort < PORT_END) {
+        tryPort++;
+        server.listen(tryPort);
+        return;
+    }
+    note('server error: ' + (e && e.message ? e.message : e));
+});
+server.listen(tryPort, function () {
+    state.port = server.address().port;
+    note('service v' + VERSION + ' siap di port ' + state.port);
+});
