@@ -19,7 +19,7 @@ var http = require('http');
 var net = require('net');
 var url = require('url');
 
-var VERSION = 5;
+var VERSION = 6;
 var PORT_START = 8097;
 var PORT_END = 8199;
 var MAXLOG = 80;
@@ -94,7 +94,8 @@ function packet(cmd, arg0, arg1, data) {
 
 var LOCAL_ID = 12345;
 
-function sdbRun(service, cb) {
+function sdbRun(service, cb, opts) {
+    opts = opts || {};
     var socket = net.connect(SDB_PORT, '127.0.0.1');
     var chunks = [];
     var buf = Buffer.alloc(0);
@@ -170,7 +171,14 @@ function sdbRun(service, cb) {
                 socket.write(packet(C.OKAY, localId, remoteId, Buffer.alloc(0)));
                 armIdle();
             } else if (cmd === C.OKAY) {
-                if (arg1 === localId && remoteId < 0) remoteId = arg0;
+                if (arg1 === localId && remoteId < 0) {
+                    remoteId = arg0;
+                    if (opts.writeAfter && remoteId >= 0) {
+                        pktNote('KIRIM WRTE "' + String(opts.writeAfter).slice(0, 40).replace(/\n/g, '\\n') + '"');
+                        socket.write(packet(C.WRTE, localId, remoteId,
+                            Buffer.from(String(opts.writeAfter), 'utf8')));
+                    }
+                }
                 armIdle();
             } else if (cmd === C.CLSE) {
                 socket.write(packet(C.CLSE, localId, remoteId, Buffer.alloc(0)));
@@ -237,6 +245,16 @@ function handler(req, res) {
             if (err) return send(res, 500, { ok: false, error: String(err.message || err) });
             send(res, 200, { ok: true, tag: tag, out: out });
         });
+    }
+
+    if (u.pathname === '/shell') {
+        if (!q.cmd) return send(res, 400, { ok: false, error: 'perlu ?cmd=' });
+        var svc = q.service ? String(q.service) : 'shell:0';
+        return sdbRun(svc, function (err, out, tag) {
+            var o = { ok: !err && out.length > 0, tag: tag, service: svc, out: out, error: err ? String(err.message || err) : null };
+            if (q.verbose) o.packets = state.packets;
+            send(res, 200, o);
+        }, { writeAfter: String(q.cmd) + (q.nonl ? '' : '\n') });
     }
 
     if (u.pathname === '/debug') {
